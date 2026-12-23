@@ -10,8 +10,6 @@
 //! Finish keeps them; Cancel puts the feature back as it was when the editor opened (one more
 //! undoable edit). The editor closes with its feature.
 
-use std::collections::BTreeSet;
-
 use cad_values::Vec3;
 use egui::Pos2;
 use serde_json::{Value, json};
@@ -19,7 +17,7 @@ use solidcraft_engine::doc::FeatureKind;
 
 use crate::{
     SolveApp,
-    cage_edit::{self, Cage, CageEditor, Part, Picks},
+    cage_edit::{self, Cage, CageEditor, Grab, Kinds, Part, Picks},
     dialogs::{Dialog, Kind},
     viewport::{Hit, Proj},
 };
@@ -165,6 +163,10 @@ impl CageEditor for Tspline {
         Some(with(&Cage {
             points: &net.points,
             shown: &|k| !net.hidden.get(k).copied().unwrap_or(true),
+            locked: &|_| false,
+            behind: &|_, _| false,
+            pickable: Kinds::ALL,
+            closed: false,
             lines: &net.lines,
             squares: &squares,
             preview: e.dragging.unwrap_or(Vec3::ZERO),
@@ -194,23 +196,23 @@ impl CageEditor for Tspline {
     }
 
     /// Its opening's own ([`Edit::opening`]).
-    fn triad_id(app: &SolveApp) -> egui::Id {
+    fn triad_id(app: &SolveApp, _ui: &egui::Ui) -> egui::Id {
         egui::Id::unique("sc_tspline_triad").with(app.dialog.as_ref().and_then(edit).map_or(0, |e| e.opening))
     }
 
-    fn moved(app: &mut SolveApp, points: &BTreeSet<usize>, drag: crate::gizmo::Drag) {
+    fn moved(app: &mut SolveApp, grab: Grab) {
         let Some(e) = edit_mut(app) else { return };
-        if let crate::gizmo::Change::Translate(by) = drag.change {
+        if let crate::gizmo::Change::Translate(by) = grab.drag.change {
             e.dragging = Some(by);
         }
-        if !drag.done {
+        if !grab.drag.done {
             return;
         }
         let by = e.dragging.take().unwrap_or(Vec3::ZERO);
         if by == Vec3::ZERO {
             return;
         }
-        let points: Vec<[f64; 3]> = points.iter().filter_map(|k| e.net.points.get(*k)).map(|p| [p.x, p.y, p.z]).collect();
+        let points: Vec<[f64; 3]> = grab.points.iter().filter_map(|k| e.net.points.get(*k)).map(|p| [p.x, p.y, p.z]).collect();
         let params = json!({"feature": e.feature, "points": points, "by": [by.x, by.y, by.z]});
         // The command runs as from no dialog, and the editor stays open whatever it does.
         let editor = app.dialog.take();
@@ -220,8 +222,8 @@ impl CageEditor for Tspline {
         app.dialog = editor;
     }
 
-    fn menu() -> crate::context_menu::Target {
-        crate::context_menu::Target::TsplineCage
+    fn menu() -> Option<crate::context_menu::Target> {
+        Some(crate::context_menu::Target::TsplineCage)
     }
 }
 
@@ -231,8 +233,8 @@ pub(crate) fn hit(app: &SolveApp, proj: &Proj, pos: Pos2) -> Option<usize> {
 }
 
 /// The view handles of the cage points a box takes.
-pub(crate) fn boxed(app: &SolveApp, proj: &Proj, takes: impl Fn(Pos2) -> bool) -> Vec<usize> {
-    cage_edit::boxed::<Tspline>(app, proj, takes).into_iter().map(handle).collect()
+pub(crate) fn boxed(app: &SolveApp, proj: &Proj, region: &crate::selection::BoxSel) -> Vec<usize> {
+    cage_edit::boxed::<Tspline>(app, proj, region).into_iter().map(handle).collect()
 }
 
 /// Pick the cage handles `handles`: replace the picks, add them, or toggle each one.
@@ -252,7 +254,8 @@ pub(crate) fn canvas(app: &mut SolveApp, ui: &mut egui::Ui, painter: &egui::Pain
         refresh(app, e);
     }
     app.dialog = Some(d);
-    cage_edit::show::<Tspline>(app, ui, painter, proj);
+    cage_edit::draw::<Tspline>(app, painter, proj);
+    cage_edit::drag::<Tspline>(app, ui, painter, proj);
 }
 
 /// A right-click over the cage opens its menu, on the hovered part. False when the editor is not open.

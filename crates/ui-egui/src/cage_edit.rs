@@ -13,9 +13,13 @@ use solidcraft_theme::Tokens;
 use crate::{SolveApp, viewport::Proj};
 
 /// How near a cage point a press takes it, on screen.
-pub(crate) const POINT_REACH: f32 = 9.0;
+const POINT_REACH: f32 = 9.0;
 /// How near a cage line a press takes it, on screen.
 const LINE_REACH: f32 = 6.0;
+/// Two hits this close on screen are one place: the nearer to the eye wins ([`Cage::closed`]).
+const SAME_PLACE: f32 = 1.0;
+/// How much of its ink a part behind the model keeps ([`Cage::behind`]).
+const BEHIND: f32 = 0.35;
 
 /// A part of a cage, by its index in it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -25,11 +29,33 @@ pub(crate) enum Part {
     Square(usize),
 }
 
-/// A cage in world coordinates. Lines and squares name their points by index.
+/// The kinds of part a click may take. A box takes the first of them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Kinds {
+    pub points: bool,
+    pub lines: bool,
+    pub squares: bool,
+}
+
+impl Kinds {
+    pub const ALL: Kinds = Kinds { points: true, lines: true, squares: true };
+}
+
+/// A cage in world coordinates. Lines and squares name their points by index; a square with no
+/// outline is an empty slot, never drawn or picked.
 pub(crate) struct Cage<'a> {
     pub points: &'a [Vec3],
     /// Whether a point is drawn and picked.
     pub shown: &'a dyn Fn(usize) -> bool,
+    /// Whether a point can't be moved: it has the colour of locked sketch geometry.
+    pub locked: &'a dyn Fn(usize) -> bool,
+    /// Whether the model hides a point. A line is behind when both its ends are. What is behind is
+    /// drawn fainter, and picked only where nothing in front of it is.
+    pub behind: &'a dyn Fn(&Proj, usize) -> bool,
+    pub pickable: Kinds,
+    /// The cage goes all round the model, so its far side lies behind its near side: of parts at
+    /// one place on screen the nearest to the eye is picked. A sheet's is the first in the cage.
+    pub closed: bool,
     pub lines: &'a [[usize; 2]],
     pub squares: &'a [&'a [usize]],
     /// The move of a drag in progress that `points` don't have yet: the points the picks move are
@@ -52,6 +78,11 @@ impl Picks {
             Part::Line(k) => self.lines.contains(&k),
             Part::Square(k) => self.squares.contains(&k),
         }
+    }
+
+    pub fn parts(&self) -> impl Iterator<Item = Part> {
+        let (points, lines) = (self.points.iter().copied().map(Part::Point), self.lines.iter().copied().map(Part::Line));
+        points.chain(lines).chain(self.squares.iter().copied().map(Part::Square))
     }
 
     /// Pick `parts`: replace the picks, or with `add` keep them too; `toggle` takes out one that
@@ -101,17 +132,34 @@ pub(crate) trait CageEditor {
     /// The triad on the picks, whose moving points have their middle at `middle`; `None` while
     /// they can't be moved.
     fn triad(app: &SolveApp, middle: Vec3) -> Option<crate::gizmo::Triad>;
-    fn triad_id(app: &SolveApp) -> egui::Id;
+    fn triad_id(app: &SolveApp, ui: &egui::Ui) -> egui::Id;
+    /// Whether the triad's handles scale instead of moving and turning.
+    fn scales(_app: &SolveApp, _ui: &egui::Ui) -> bool {
+        false
+    }
 
-    /// The triad is being dragged: show `points` moved by `drag`, and when it is done make the
+    /// The triad is being dragged: show the points moved by the drag, and when it is done make the
     /// whole move one undoable change.
-    fn moved(app: &mut SolveApp, points: &BTreeSet<usize>, drag: crate::gizmo::Drag);
+    fn moved(app: &mut SolveApp, grab: Grab);
 
-    /// The menu a right-click opens.
-    fn menu() -> crate::context_menu::Target;
+    /// The menu a right-click opens, if the editor has one.
+    fn menu() -> Option<crate::context_menu::Target> {
+        None
+    }
 }
 
-/// The part under `pos`: a point first, then a line, then a square.
+/// A frame of the triad's drag.
+pub(crate) struct Grab<'a> {
+    pub ui: &'a egui::Ui,
+    pub proj: &'a Proj,
+    pub triad: crate::gizmo::Triad,
+    pub drag: crate::gizmo::Drag,
+    /// The points the picks move.
+    pub points: BTreeSet<usize>,
+}
+
+/// The part under `pos`: a point first, then a line, then a square, then a point or line behind
+/// the model.
 pub(crate) fn hit<E: CageEditor>(app: &SolveApp, proj: &Proj, pos: Pos2) -> Option<Part> {
     if !proj.rect.contains(pos) || crate::shell::covered(app, pos) {
         return None;
@@ -119,9 +167,10 @@ pub(crate) fn hit<E: CageEditor>(app: &SolveApp, proj: &Proj, pos: Pos2) -> Opti
     E::cage(app, |cage| cage.hit(proj, pos))?
 }
 
-/// The points a box takes: each one whose marker lies in it.
-pub(crate) fn boxed<E: CageEditor>(app: &SolveApp, proj: &Proj, takes: impl Fn(Pos2) -> bool) -> Vec<Part> {
-    E::cage(app, |cage| cage.boxed(proj, takes)).unwrap_or_default()
+/// What a box takes, on both sides of the model: the points whose marker it takes; where points
+/// can't be picked the lines, or the squares, that it takes.
+pub(crate) fn boxed<E: CageEditor>(app: &SolveApp, proj: &Proj, region: &crate::selection::BoxSel) -> Vec<Part> {
+    E::cage(app, |cage| cage.boxed(proj, region)).unwrap_or_default()
 }
 
 /// Pick `parts` as a click or a box does: replace the picks, add to them, or toggle each part.
@@ -141,21 +190,21 @@ pub(crate) fn triad<E: CageEditor>(app: &SolveApp) -> Option<crate::gizmo::Triad
     E::triad(app, middle)
 }
 
-/// Each frame: draw the cage and the triad, and hand the triad's drag to the editor.
-pub(crate) fn show<E: CageEditor>(app: &mut SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj) {
+/// Draw the cage with its hover and picks.
+pub(crate) fn draw<E: CageEditor>(app: &SolveApp, painter: &egui::Painter, proj: &Proj) {
     let (picks, hover) = (E::picks(app), E::hovered(app));
-    let Some(moving) = E::cage(app, |cage| {
-        let moving = picks.moving(cage);
-        cage.draw(painter, proj, E::HANDLES, hover, &picks, &moving);
-        moving
-    }) else {
-        return;
-    };
-    if let Some(triad) = triad::<E>(app)
-        && let Some(drag) = crate::gizmo::show(ui, painter, proj, E::triad_id(app), &triad, 0.0)
-    {
-        E::moved(app, &moving, drag);
-    }
+    E::cage(app, |cage| cage.draw(painter, proj, E::HANDLES, hover, &picks));
+}
+
+/// Show the triad on the picks and hand its drag to the editor. True while it is dragged.
+pub(crate) fn drag<E: CageEditor>(app: &mut SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj) -> bool {
+    let Some(triad) = triad::<E>(app) else { return false };
+    let (id, scale) = (E::triad_id(app, ui), E::scales(app, ui));
+    let Some(drag) = crate::gizmo::show_mode(ui, painter, proj, id, &triad, 0.0, scale) else { return false };
+    let picks = E::picks(app);
+    let points = E::cage(app, |cage| picks.moving(cage)).unwrap_or_default();
+    E::moved(app, Grab { ui, proj, triad, drag, points });
+    true
 }
 
 /// A right-click over the cage: the hovered part is picked, unless it already is, and the
@@ -166,7 +215,9 @@ pub(crate) fn open_menu<E: CageEditor>(app: &mut SolveApp, at: Pos2) {
     {
         pick::<E>(app, [part], false, false);
     }
-    crate::context_menu::open_for(app, at, E::menu());
+    if let Some(menu) = E::menu() {
+        crate::context_menu::open_for(app, at, menu);
+    }
 }
 
 fn screen(proj: &Proj, p: Vec3) -> Option<Pos2> {
@@ -178,44 +229,97 @@ impl Cage<'_> {
         self.points.get(k).and_then(|p| screen(proj, *p))
     }
 
+    fn outline(&self, proj: &Proj, square: &[usize]) -> Vec<Pos2> {
+        square.iter().filter_map(|k| self.at(proj, *k)).collect()
+    }
+
+    fn middle(&self, square: &[usize]) -> Vec3 {
+        let points: Vec<Vec3> = square.iter().filter_map(|k| self.points.get(*k).copied()).collect();
+        points.iter().fold(Vec3::ZERO, |a, p| a + *p) / points.len().max(1) as f64
+    }
+
+    /// Whether both ends of a line are behind the model.
+    fn line_behind(&self, proj: &Proj, line: &[usize; 2]) -> bool {
+        line.iter().all(|k| (self.behind)(proj, *k))
+    }
+
     /// The screen maths is the shared one: the viewport's glyph pick, the Forms editor's segment
     /// hit, the selection's polygon test.
     fn hit(&self, proj: &Proj, pos: Pos2) -> Option<Part> {
-        let points = (0..self.points.len()).filter(|k| (self.shown)(*k)).filter_map(|k| self.at(proj, k).map(|s| (k, s)));
-        if let Some((k, _)) = crate::selection::nearest_glyph(points, pos, POINT_REACH) {
-            return Some(Part::Point(k));
-        }
+        let from = proj.cam.eye();
+        let eye = |p: Vec3| form_maths::distance2(p, from);
         let projection = Projection { matrix: proj.vp.0, origin: [proj.rect.left(), proj.rect.top()], size: [proj.rect.width(), proj.rect.height()] };
-        let line = self
-            .lines
-            .iter()
-            .enumerate()
-            .filter_map(|(k, [a, b])| {
-                let (d2, _) = form_maths::segment_hit(projection, [pos.x, pos.y], [*self.points.get(*a)?, *self.points.get(*b)?])?;
-                (d2 <= LINE_REACH * LINE_REACH).then_some((k, d2))
-            })
-            .min_by(|a, b| a.1.total_cmp(&b.1));
-        if let Some((k, _)) = line {
-            return Some(Part::Line(k));
-        }
-        self.squares
-            .iter()
-            .position(|q| {
-                let outline: Vec<Pos2> = q.iter().filter_map(|k| self.at(proj, *k)).collect();
-                crate::selection::inside_polygon(pos, &outline)
-            })
-            .map(Part::Square)
+        let pixel = [pos.x, pos.y];
+        let point = |behind: bool| {
+            let shown = (0..self.points.len()).filter(|k| self.pickable.points && (self.shown)(*k));
+            if !self.closed {
+                let points = shown.filter(|k| (self.behind)(proj, *k) == behind).filter_map(|k| self.at(proj, k).map(|s| (k, s)));
+                return crate::selection::nearest_glyph(points, pos, POINT_REACH).map(|(k, _)| Part::Point(k));
+            }
+            let near = shown.filter_map(|k| {
+                let p = *self.points.get(k)?;
+                let (d2, _) = form_maths::segment_hit(projection, pixel, [p, p])?;
+                (d2 <= POINT_REACH * POINT_REACH && (self.behind)(proj, k) == behind).then(|| (k, d2.max(0.0).sqrt(), eye(p)))
+            });
+            front(near.collect()).map(Part::Point)
+        };
+        let line = |behind: bool| {
+            let near = self.lines.iter().enumerate().filter(|_| self.pickable.lines).filter_map(|(k, line)| {
+                let [a, b] = *line;
+                let (d2, at) = form_maths::segment_hit(projection, pixel, [*self.points.get(a)?, *self.points.get(b)?])?;
+                (d2 <= LINE_REACH * LINE_REACH && self.line_behind(proj, line) == behind).then(|| (k, d2.max(0.0).sqrt(), eye(at)))
+            });
+            let found = if self.closed { front(near.collect()) } else { near.min_by(|a, b| a.1.total_cmp(&b.1)).map(|(k, ..)| k) };
+            found.map(Part::Line)
+        };
+        let square = || {
+            let mut under = self
+                .squares
+                .iter()
+                .enumerate()
+                .filter(|(_, q)| self.pickable.squares && crate::selection::inside_polygon(pos, &self.outline(proj, q)));
+            let found = if self.closed { under.min_by(|(_, a), (_, b)| eye(self.middle(a)).total_cmp(&eye(self.middle(b)))) } else { under.next() };
+            found.map(|(k, _)| Part::Square(k))
+        };
+        point(false).or_else(|| line(false)).or_else(square).or_else(|| point(true)).or_else(|| line(true))
     }
 
-    fn boxed(&self, proj: &Proj, takes: impl Fn(Pos2) -> bool) -> Vec<Part> {
-        (0..self.points.len()).filter(|k| (self.shown)(*k)).filter(|k| self.at(proj, *k).is_some_and(&takes)).map(Part::Point).collect()
+    fn boxed(&self, proj: &Proj, region: &crate::selection::BoxSel) -> Vec<Part> {
+        // One partly outside the view's depth is left out.
+        let whole = |ids: &[usize], close: bool| {
+            let mut line = self.outline(proj, ids);
+            if line.is_empty() || line.len() != ids.len() {
+                return false;
+            }
+            if close && let Some(first) = line.first().copied() {
+                line.push(first);
+            }
+            region.takes(&line)
+        };
+        if self.pickable.points {
+            let marker = egui::Vec2::splat(2.0 * POINT_REACH);
+            (0..self.points.len())
+                .filter(|k| (self.shown)(*k))
+                .filter(|k| self.at(proj, *k).is_some_and(|at| region.takes_rect(egui::Rect::from_center_size(at, marker))))
+                .map(Part::Point)
+                .collect()
+        } else if self.pickable.lines {
+            self.lines.iter().enumerate().filter(|(_, line)| whole(*line, false)).map(|(k, _)| Part::Line(k)).collect()
+        } else {
+            self.squares.iter().enumerate().filter(|(_, q)| whole(q, true)).map(|(k, _)| Part::Square(k)).collect()
+        }
     }
 
     /// Draw the squares that are lit up, the lines, then the points. A picked part is in the
     /// selection's colours, and so is every point the picks move; the hovered one is in the
-    /// hover's.
-    fn draw(&self, painter: &egui::Painter, proj: &Proj, handles: &str, hover: Option<Part>, picks: &Picks, moving: &BTreeSet<usize>) {
+    /// hover's. A locked point keeps its colour as a ring while it is picked.
+    fn draw(&self, painter: &egui::Painter, proj: &Proj, handles: &str, hover: Option<Part>, picks: &Picks) {
         let t = Tokens::get();
+        let moving = picks.moving(self);
+        // Asked for once a point: the lines ask again for their ends.
+        let hidden: Vec<bool> = (0..self.points.len()).map(|k| (self.behind)(proj, k)).collect();
+        let behind = |k: &usize| hidden.get(*k).copied().unwrap_or(false);
+        let ink = |faint: bool| if faint { t.body_edge.gamma_multiply(BEHIND) } else { t.body_edge };
         let at = |k: usize| {
             let offset = if moving.contains(&k) { self.preview } else { Vec3::ZERO };
             self.points.get(k).and_then(|p| screen(proj, *p + offset))
@@ -240,28 +344,50 @@ impl Cage<'_> {
             }
             crate::scenario::publish_handle(&format!("{handles}:square:{k}"), middle.to_pos2());
         }
-        for (k, [a, b]) in self.lines.iter().enumerate() {
-            let (Some(a), Some(b)) = (at(*a), at(*b)) else { continue };
+        for (k, line) in self.lines.iter().enumerate() {
+            let (Some(a), Some(b)) = (at(line[0]), at(line[1])) else { continue };
             let stroke = if picks.lines.contains(&k) {
                 Stroke::new(2.5, t.sel_edge)
             } else if hover == Some(Part::Line(k)) {
                 Stroke::new(2.5, t.hover_edge)
             } else {
                 // The body's own edge ink: it stands out on the sheet in light and dark themes.
-                Stroke::new(1.0, t.body_edge)
+                Stroke::new(1.0, ink(line.iter().all(behind)))
             };
             painter.line_segment([a, b], stroke);
             crate::scenario::publish_handle(&format!("{handles}:line:{k}"), a + (b - a) * 0.5);
         }
         for k in (0..self.points.len()).filter(|k| (self.shown)(*k)) {
             let Some(s) = at(k) else { continue };
-            let picked = moving.contains(&k);
-            let r = if picked || hover == Some(Part::Point(k)) { 5.0 } else { 3.5 };
-            let fill = if picked { t.sel_vertex } else { t.body_edge };
-            painter.circle(s, r, fill, Stroke::new(1.0, t.viewport_top));
+            let (picked, locked) = (moving.contains(&k), (self.locked)(k));
+            let lit = picked || hover == Some(Part::Point(k));
+            let faint = !lit && !locked && behind(&k);
+            let r = if lit { 5.0 } else { 3.5 };
+            let fill = if picked {
+                t.sel_vertex
+            } else if locked {
+                t.sketch_locked
+            } else {
+                ink(faint)
+            };
+            let ring = if picked && locked {
+                Stroke::new(2.0, t.sketch_locked)
+            } else if faint {
+                Stroke::NONE
+            } else {
+                Stroke::new(1.0, t.viewport_top)
+            };
+            painter.circle(s, r, fill, ring);
             crate::scenario::publish_handle(&format!("{handles}:point:{k}"), s);
         }
     }
+}
+
+/// The nearest on screen of `near` (index, distance on screen, distance to the eye); of those
+/// within [`SAME_PLACE`] of it, the one nearest the eye.
+fn front(near: Vec<(usize, f32, f64)>) -> Option<usize> {
+    let best = near.iter().map(|(_, d, _)| *d).min_by(f32::total_cmp)?;
+    near.into_iter().filter(|(_, d, _)| *d <= best + SAME_PLACE).min_by(|a, b| a.2.total_cmp(&b.2)).map(|(k, ..)| k)
 }
 
 #[cfg(test)]
@@ -272,7 +398,17 @@ mod tests {
     fn with_square<R>(with: impl FnOnce(&Cage) -> R) -> R {
         let points = [Vec3::ZERO, Vec3::new(10.0, 0.0, 0.0), Vec3::new(10.0, 10.0, 0.0), Vec3::new(0.0, 10.0, 0.0)];
         let outline = [0, 1, 2, 3];
-        with(&Cage { points: &points, shown: &|_| true, lines: &[[0, 1], [1, 2]], squares: &[&outline], preview: Vec3::ZERO })
+        with(&Cage {
+            points: &points,
+            shown: &|_| true,
+            locked: &|_| false,
+            behind: &|_, _| false,
+            pickable: Kinds::ALL,
+            closed: false,
+            lines: &[[0, 1], [1, 2]],
+            squares: &[&outline],
+            preview: Vec3::ZERO,
+        })
     }
 
     #[test]
@@ -292,6 +428,13 @@ mod tests {
         assert_eq!(picks, Picks { squares: BTreeSet::from([0]), ..Picks::default() });
         picks.pick([], false, false);
         assert_eq!(picks, Picks::default());
+    }
+
+    #[test]
+    fn of_parts_at_one_place_the_nearest_to_the_eye_is_in_front() {
+        assert_eq!(front(vec![(0, 0.2, 900.0), (1, 0.9, 100.0), (2, 1.5, 1.0)]), Some(1));
+        assert_eq!(front(vec![(0, 3.0, 1.0), (1, 0.5, 900.0)]), Some(1));
+        assert_eq!(front(Vec::new()), None);
     }
 
     #[test]
